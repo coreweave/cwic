@@ -1088,15 +1088,25 @@ cwic registry operation list acme | cwic registry operation get
 
 Manage CoreWeave NodePool resources.
 
+Upgrade and rollback final confirmation requires a terminal. Scripts must pass
+`--yes`; piping `yes` into these commands is rejected. Rollback may first ask a
+separate question about changing the configuration update strategy to Manual.
+
 ```bash
 # Apply pending node profile to NodePool 
 cwic nodepool upgrade <nodepool-name>
+
+# Upgrade without an interactive confirmation (for scripts)
+cwic nodepool upgrade <nodepool-name> --yes
 
 # Rollback to the immediate prior node profile from the current active profile
 cwic nodepool rollback <nodepool-name>
 
 # Rollback to the specified nodeprofile
 cwic nodepool rollback <nodepool-name> <nodeprofile-name>
+
+# Rollback without an interactive confirmation (for scripts)
+cwic nodepool rollback <nodepool-name> --yes
 
 # View Nodes associated with nodepool
 cwic nodepool node get <nodepool-name>
@@ -1116,6 +1126,13 @@ cwic nodepool rollout start <nodepool-name>
 cwic nodepool rollout stop <nodepool-name> 
 
 ```
+
+Rollout start asks for confirmation for each eligible nodepool, in command-line order;
+repeated names are processed once. Declining skips that nodepool, while a confirmation
+error stops processing. Earlier approved rollouts remain started.
+For scripts or other non-interactive use, pass `--yes` (`-y`); piped confirmation
+answers are rejected. Confirmation errors and cancellation do not authorize a rollout,
+including when `--yes` is supplied.
 
 **Features:**
 - Manage staging and rollback of Node configurations
