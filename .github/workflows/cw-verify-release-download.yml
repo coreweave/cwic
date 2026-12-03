@@ -1,0 +1,42 @@
+name: Verify release download
+
+on:
+  release:
+    types: [published]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Published release tag to verify (e.g. v1.49.0)
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    runs-on: cw-static-pub-x64-4c
+    timeout-minutes: 5
+    steps:
+      - name: Check the Linux x86_64 archive against the published SHA-256
+        shell: bash
+        env:
+          TAG: ${{ github.event.release.tag_name || inputs.tag }}
+        run: |
+          if [[ ! "$TAG" =~ ^v[0-9][a-zA-Z0-9.+-]*$ ]]; then
+            echo "Expected a CWIC version tag such as v1.49.0" >&2
+            exit 1
+          fi
+
+          asset=cwic_Linux_x86_64.tar.gz
+          url="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/releases/download/$TAG"
+          for file in checksums.txt "$asset"; do
+            curl --fail --silent --show-error --location --proto '=https' --retry 3 "$url/$file" --output "$file"
+          done
+
+          digest=$(awk -v asset="$asset" '$2 == asset { print $1 }' checksums.txt)
+          if [[ ! "$digest" =~ ^[[:xdigit:]]{64}$ ]]; then
+            echo "Expected one SHA-256 checksum for $asset in $TAG" >&2
+            exit 1
+          fi
+          printf '%s  %s\n' "$digest" "$asset" | sha256sum -c -
