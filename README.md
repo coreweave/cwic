@@ -110,7 +110,7 @@ cwic update
 
 ### 1. Authentication
 
-Before using CWIC, you need to authenticate with CoreWeave. You can either provide a token directly or use the interactive browser-based authentication:
+Authenticate with CoreWeave using an API token, a service account with an OIDC token source, or interactive browser login.
 
 ```bash
 # Interactive authentication (opens browser)
@@ -130,6 +130,40 @@ This CW token will be used for different functionality throughout `cwic` includi
  - metrics querying
 - `cwobject` interactions
  - CW API interactions (CKS cluster listing)
+
+#### Service account authentication
+
+To authenticate a CI job or Kubernetes workload, save an SDK service account
+profile with `cwic auth login`. Supply the service account UUID, organization ID,
+and exactly one OIDC token source. Use `--token-file` for a mounted token, or
+`--token-cmd` for a helper that prints a raw token or Kubernetes
+`ExecCredential` JSON with a `status.token` field.
+
+```bash
+cwic auth login --serviceaccount "$ACCOUNT_ID" --org-id "$ORG_ID" --token-file /path/to/oidc-token --token-duration 2h
+cwic auth login --serviceaccount "$ACCOUNT_ID" --org-id "$ORG_ID" --token-cmd -- get-oidc-token --audience https://coreweave.com/iam
+```
+
+Login exchanges a fresh OIDC token before replacing the organization's saved
+login. It saves the absolute token file path or the helper's arguments and
+working directory in `~/.cwic/config.json`. Keep secrets out of helper arguments.
+Pass them through the environment or a credential file.
+
+The CoreWeave bearer is cached on disk by default. Use `--storage=keyring`
+to select the OS keyring. Subsequent logins reuse the organization's storage
+choice. Login requests a one-hour bearer by default. Use `--token-duration`
+to request a lifetime from five minutes to eight hours in whole seconds.
+
+HTTP API clients retrieve credentials through the SDK provider on each request.
+The SDK reuses cached credentials and refreshes them near expiry, including
+during long-running commands. Credential exports retrieve a single bearer and
+include its expiration where the output format supports it.
+
+Use `--api-url` at login to select the token exchange server (default
+`https://api.coreweave.com`). The saved profile uses that endpoint for renewals.
+
+Commands that support `COREWEAVE_API_TOKEN` keep their existing override.
+Run `cwic auth whoami` to check the active saved login.
 
 ### 2. Verify Authentication
 
@@ -175,10 +209,11 @@ cwic cluster auth all --oidc-auth -- kubelogin get-token \
   --oidc-issuer-url=https://issuer.example.com --oidc-client-id=kubernetes
 ```
 
-Generated kubeconfigs embed a static token by default. With `--cwic-auth`,
-they instead authenticate through an exec block that runs `cwic auth k8s api-token`
-at use time, so re-running `cwic auth login` re-credentials every kubeconfig
-at once without storing the token in the kubeconfig.
+For API token logins, generated kubeconfigs embed the token by default.
+Pass `--cwic-auth` to have Kubernetes run `cwic auth k8s api-token` when it
+needs credentials. Saved service accounts use this exec plugin by default.
+The plugin reads the login for the pinned organization and reports the
+service account token's expiry so Kubernetes can request a fresh token.
 
 With `--oidc-auth`, the command and arguments after `--` are saved in each
 generated kubeconfig's `user.exec` configuration, without embedding the API token.
@@ -293,13 +328,16 @@ cwic auth whoami -o json
 cwic auth whoami -o yaml
 cwic auth whoami -o name
 
+# Use a saved organization for one invocation. The active organization stays selected.
+cwic --profile cwc38d auth token
+
 # Switch between authenticated accounts
 cwic auth switch [organization]
 
 # List all authenticated accounts
 cwic auth switch
 
-# Logout from current organization
+# Logout from current organization. The first remaining organization in sorted order becomes active.
 cwic auth logout
 
 # Print the current organization's token
@@ -314,6 +352,22 @@ cwic auth accesskey oidc -- <command that prints an OIDC token>
 # Exchange a CoreWeave API token for temporary object-storage credentials
 cwic auth accesskey api-token
 ```
+
+Use an organization ID from your saved logins for `--profile`. The profile
+takes precedence over `COREWEAVE_API_TOKEN`. Commands with an explicit
+`--org-id` use that organization. `cwobject` uses the static keys of a file
+passed with an explicit `--config`; the profile replaces static keys from the
+default `~/.s3cfg` and from the environment. Run `auth login`, `auth logout`, and
+`auth switch` without `--profile` to change your saved logins.
+
+If the selected profile has no stored token, `auth token` and `auth whoami`
+return an error that names the profile.
+
+The kubeconfig context selects the Kubernetes cluster. You can use
+`--profile` for read-only commands such as `node get`, but it does not change
+the context. Commands that write to Kubernetes, such as `node cordon` and
+`nodepool upgrade`, reject `--profile`. Check the context before running
+these commands without `--profile`.
 
 **Examples:**
 
@@ -398,14 +452,12 @@ whichever backend that organization's token already uses (see
 
 #### Object Storage Credentials from an API Token
 
-`cwic auth accesskey api-token` does the same job as the `oidc` subcommand, but
-exchanges a CoreWeave **API token** rather than an OIDC token. Use it where
-there is no identity provider to talk to — CI jobs, servers, containers — since
-it needs no browser and no external helper command.
+`cwic auth accesskey api-token` exchanges a CoreWeave API token for temporary
+object storage credentials. It uses `COREWEAVE_API_TOKEN` when set and otherwise
+uses the active saved login. Pass `--profile` to select a saved login even when
+the environment variable is set.
 
-The token is read from `COREWEAVE_API_TOKEN`, or, when that is unset, from the
-token stored by `cwic auth login` for the active organization. So on a laptop it
-generally needs no configuration at all:
+To use cwic as the AWS credential provider, add this profile to `~/.aws/config`.
 
 ```ini
 [profile coreweave]
@@ -428,10 +480,11 @@ COREWEAVE_API_TOKEN=CW-SECRET-... cwic auth accesskey api-token
 cwic auth accesskey api-token --storage=keyring
 ```
 
-Credentials are cached per token and organization, and reused until they near
-expiry, so repeated `aws` calls do not mint a new
-access key each time. The cache key is a digest, so the token itself is never
-written to the cache directory or the keyring.
+cwic caches temporary credentials separately for each CoreWeave API endpoint.
+For static tokens, rotating the token starts a new cache entry. For saved service
+accounts, the cache key uses the profile identity, so rotating the bearer token
+doesn't invalidate the S3 credentials. cwic only requests a bearer when it
+needs to obtain or refresh the S3 credentials.
 
 #### Kubernetes Credentials from an API Token
 
@@ -453,10 +506,11 @@ users:
       interactiveMode: Never
 ```
 
-Pin `--org-id` in kubeconfigs to keep kubeconfig functional after `cwic auth switch`.
-An explicit `--org-id` always reads that organization's stored login; without
-it the token comes from `COREWEAVE_API_TOKEN` when set, or the login stored
-by `cwic auth login` otherwise. 
+Pin `--org-id` in kubeconfigs so `cwic auth switch` cannot change the login
+they use. An explicit `--org-id` takes precedence over `--profile`. Without
+either flag, cwic uses `COREWEAVE_API_TOKEN` when set or the active saved login
+otherwise. For service accounts, the response includes
+`status.expirationTimestamp`.
 
 ### IAM
 
@@ -827,21 +881,21 @@ export AWS_REGION=EU-SOUTH-03B   # your CoreWeave zone
 cwic cwobject list
 ```
 
-The token is taken from `COREWEAVE_API_TOKEN`, or the login stored by
-`cwic auth login`. The credentials it mints are refreshed automatically as they
-near expiry, so long-running transfers do not fail partway through, and they are
-cached between invocations exactly as
-[`cwic auth accesskey api-token`](#object-storage-credentials-from-an-api-token)
-caches them — `--storage` selects the backend for the credentials (disk or keyring). 
-A static access/secret pair in your s3cfg or environment always takes precedence, 
-so existing setups are unaffected.
+For temporary credentials, `cwobject` uses the same login selection and cache as
+[`cwic auth accesskey api-token`](#object-storage-credentials-from-an-api-token).
+It refreshes credentials automatically during long transfers. Use `--storage`
+to select disk or keyring storage.
+
+Static keys in an explicit `--config` file always take precedence. Static keys
+in `~/.s3cfg` or the environment take precedence unless you select a saved
+login with `--profile`.
 
 The rest of this section covers configuring those static credentials explicitly.
 You can use either an s3cfg file or environment variables.
 
 When using an `s3cfg` file that follows the `s3cmd` format, you would create the file at `~/.s3cfg`, or alternatively use the `--config` flag to specify a different path. The content should look like this:
 
-```bash
+```ini
 [default]
 # Your credentials
 access_key = <your-access-key-id>
@@ -862,6 +916,7 @@ bucket_location = us-east-13a
 # Interface settings
 human_readable_sizes = True
 website_endpoint = http://%(bucket)s.cwobject.com/
+```
 
 ```bash
 # Step 1: Create an access key (if you don't have one)
